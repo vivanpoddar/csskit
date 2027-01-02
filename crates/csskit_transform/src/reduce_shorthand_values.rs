@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use css_ast::{
-	AutoOr, BoxSize, CalcableValue, ColumnGapStyleValue, CssAtomSet, DeclarationValue, FlexBasisStyleValue,
-	FlexStyleValue, LengthPercentage, NoneOr, NumericValue, RowGapStyleValue, StyleValue, Value, VisitMut, VisitNode,
+	AutoOr, BoxSize, CalcUnit, CalcableValue, ColumnGapStyleValue, CssAtomSet, DeclarationValue, FlexBasisStyleValue,
+	FlexStyleValue, Length, LengthPercentage, NoneOr, RowGapStyleValue, StyleValue, Value, VisitMut, VisitNode,
 	WidthStyleValue,
 };
 use css_parse::{Cursor, CursorSink, Declaration, Kind, SemanticEq, ToCursors, TokenId, Tokens};
@@ -82,10 +82,15 @@ where
 	/// `flex-grow` and `flex-shrink`, and `0%` for `flex-basis`.
 	///
 	/// A `flex-basis` of `0px` is not the same as `0%`, which behaves as `content` when the size of the container is
-	/// indefinite. It can only be written as `0` after both numbers, as any earlier `0` is read as one of them, so it is
-	/// written as `0q` when `flex-shrink` can be omitted.
+	/// indefinite. It can only be written as `0` after both numbers, as any earlier `0` is read as one of them, so it
+	/// gains a unit when `flex-shrink` is omitted.
 	fn reduce_flex(&self, value: &mut FlexStyleValue<'a>) {
 		let NoneOr::Some(flex) = &mut value.0 else { return };
+		let Some((grow, shrink)) = &mut flex.flex_grow else { return };
+		// The basis in `calc(1px + 1%) 1 0` is parsed as `flex-grow`.
+		if !matches!(grow.0.0.reduce().and_then(|calc| calc.as_single()), Some((CalcUnit::Number, _))) {
+			return;
+		}
 		let basis = match &flex.flex_basis {
 			Some(FlexBasisStyleValue::Width(WidthStyleValue(AutoOr::Some(Value::Literal(
 				BoxSize::LengthPercentage(basis),
@@ -96,34 +101,20 @@ where
 			},
 			_ => None,
 		};
-		let (grows_by_one, shrinks_by_one) = match &flex.flex_grow {
-			// The basis in `calc(1px + 1%) 1 0` is parsed as `flex-grow`.
-			Some((grow, _)) if !matches!(grow.0.0, NumericValue::Literal(_)) => return,
-			Some((grow, shrink)) => (grow.0.0 == 1.0, shrink.as_ref().is_none_or(|shrink| shrink.0.0 == 1.0)),
-			None => (true, true),
-		};
+		let shrinks_by_one = shrink.as_ref().is_none_or(|shrink| shrink.0.0 == 1.0);
 
-		match basis {
-			Some(LengthPercentage::Percent(percent)) => {
-				if percent.value() == 0.0 && flex.flex_grow.is_some() {
-					self.delete(&mut flex.flex_basis);
-				}
-			}
-			Some(length) if f32::from(length) == 0.0 => {
-				let zero = if shrinks_by_one { "0q" } else { "0" };
-				// This is not only for longer lengths, the `0` in `1 1 0` needs a unit once the numbers are removed.
-				if self.transformer.compacted_len(&length) != zero.len() {
-					let Some(reduced) = self.transformer.parse::<FlexBasisStyleValue>(zero) else { return };
-					self.transformer.replace(&mut flex.flex_basis, Some(reduced));
-				}
-			}
-			_ => {}
+		if matches!(basis, Some(LengthPercentage::Percent(percent)) if percent.value() == 0.0) {
+			self.delete(&mut flex.flex_basis);
+		} else if shrinks_by_one
+			&& matches!(basis, Some(LengthPercentage::Zero(_) | LengthPercentage::Length(Length::Zero(_))))
+		{
+			let Some(zero) = self.transformer.parse::<FlexBasisStyleValue>("0q") else { return };
+			self.transformer.replace(&mut flex.flex_basis, Some(zero));
 		}
-		if grows_by_one && shrinks_by_one && flex.flex_basis.is_some() {
-			if flex.flex_grow.is_some() {
-				self.delete(&mut flex.flex_grow);
-			}
-		} else if shrinks_by_one && let Some((_, shrink @ Some(_))) = &mut flex.flex_grow {
+
+		if shrinks_by_one && grow.0.0 == 1.0 && flex.flex_basis.is_some() {
+			self.delete(&mut flex.flex_grow);
+		} else if shrinks_by_one && shrink.is_some() {
 			self.delete(shrink);
 		}
 	}
@@ -358,13 +349,13 @@ mod tests {
 	}
 
 	#[test]
-	fn reduces_zero_length_flex_basis() {
+	fn reduces_flex_numbers_before_zero_length() {
 		assert_transform!(
 			CssMinifierFeature::ReduceShorthandValues,
 			CssAtomSet,
 			StyleSheet,
-			"a { flex: 0 1 0px; } b { flex: 1 0 0rem; } c { flex: 1 1 0px; } d { flex: 1 1 0; } e { flex: 1 0px; } f { flex: 0px 2 3; } g { flex: 2 0rem; } h { flex: 0px; } i { flex: 0 0 0q; }",
-			"a { flex: 0 0q; } b { flex: 1 0 0; } c { flex: 0q; } d { flex: 0q; } e { flex: 0q; } f { flex: 2 3 0; } g { flex: 2 0q; } h { flex: 0q; } i { flex: 0 0 0; }"
+			"a { flex: 0 1 0px; } b { flex: 1 1 0px; } c { flex: 1 1 0; } d { flex: 2 1 0; } e { flex: calc(2 - 1) 1 0; } f { flex: calc(1 + 1) 1 10px; }",
+			"a { flex: 0 0px; } b { flex: 0px; } c { flex: 0q; } d { flex: 2 0q; } e { flex: 0q; } f { flex: calc(1 + 1) 10px; }"
 		);
 	}
 

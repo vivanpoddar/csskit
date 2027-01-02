@@ -1,12 +1,15 @@
 use crate::prelude::*;
-use css_ast::{CssTypes, DeclarationValue, Length, MathFunction, UnitlessZeroResolves, VisitMut, VisitNode};
+use css_ast::{
+	CssTypes, DeclarationValue, FontSizeStyleValue, Length, LineHeightStyleValue, MathFunction, UnitlessZeroResolves,
+	VisitMut, VisitNode,
+};
 use css_parse::{Declaration, format_in};
 
 pub struct ReduceLengths<'a, 'ctx, N: NodeWithMetadata<CssMetadata>> {
 	pub transformer: &'ctx Transformer<'a, CssMetadata, N, CssMinifierFeature>,
-	/// Tracks how unitless zero resolves in the current declaration context. When visiting inside a declaration where
-	/// unitless zero resolves to Number, we skip the converting zero lengths to unitless zero.
-	unitless_zero_resolves: UnitlessZeroResolves,
+	/// The shortest zero length in the current slot: `0`, or `0q` where a unitless zero resolves to Number. `None`
+	/// outside of declarations, where zero lengths are kept.
+	shortest_zero: Option<&'static str>,
 	/// Depth of math-function nesting (`calc()`, `min()`, etc). Inside a math function a `0px`
 	/// carries its `<length>` type, whereas a unitless `0` is a `<number>`; reducing one to the
 	/// other changes the calc's resolved type, so zero-length reduction is suppressed while > 0.
@@ -22,7 +25,7 @@ where
 	}
 
 	fn new(transformer: &'ctx Transformer<'a, CssMetadata, N, CssMinifierFeature>) -> Self {
-		Self { transformer, unitless_zero_resolves: UnitlessZeroResolves::Number, math_depth: 0 }
+		Self { transformer, shortest_zero: None, math_depth: 0 }
 	}
 }
 
@@ -42,12 +45,25 @@ where
 		&mut self,
 		decl: &mut Declaration<'a, T, CssMetadata>,
 	) -> VisitFlow {
-		self.unitless_zero_resolves = decl.value.property_metadata().unitless_zero_resolves;
+		self.shortest_zero = match decl.value.property_metadata().unitless_zero_resolves {
+			UnitlessZeroResolves::Length => Some("0"),
+			// Browsers which need a prefixed property do not support the `q` unit.
+			UnitlessZeroResolves::Number if !decl.name.metadata().vendor_prefixes.is_none() => None,
+			UnitlessZeroResolves::Number => Some("0q"),
+		};
 		VisitFlow::DESCEND
 	}
 
 	fn exit_declaration<T: DeclarationValue<'a, CssMetadata>>(&mut self, _decl: &mut Declaration<'a, T, CssMetadata>) {
-		self.unitless_zero_resolves = UnitlessZeroResolves::Number;
+		self.shortest_zero = None;
+	}
+
+	fn visit_font_size_style_value(&mut self, _value: &mut FontSizeStyleValue<'a>) {
+		self.shortest_zero = Some("0");
+	}
+
+	fn visit_line_height_style_value(&mut self, _value: &mut LineHeightStyleValue<'a>) {
+		self.shortest_zero = Some("0q");
 	}
 
 	fn visit_math_function<T>(&mut self, _math: &mut MathFunction<'a, T>) {
@@ -83,27 +99,29 @@ where
 			}
 		};
 
-		let can_reduce_to_unitless = self.unitless_zero_resolves == UnitlessZeroResolves::Length;
-
-		let replacement =
-			if can_reduce_to_unitless && matches!(resolved, ResolvedType::UnitedZero | ResolvedType::Resolved(0.0)) {
-				"0"
-			} else if let ResolvedType::Resolved(px) = resolved
-				&& px.is_finite()
-				&& !matches!(length, Length::Px(_))
-			{
-				let Some(compacted) =
-					self.transformer.compact(format_in!(in self.transformer.alloc(), "{}px", px).into_str())
-				else {
-					return;
-				};
-				if compacted.len() > self.transformer.compacted_len(length) {
-					return;
-				}
-				compacted
-			} else {
+		let replacement = if let Some(zero) = self.shortest_zero
+			&& matches!(resolved, ResolvedType::UnitedZero | ResolvedType::Resolved(0.0))
+		{
+			if self.transformer.compacted_len(length) <= zero.len() {
+				return;
+			}
+			zero
+		} else if let ResolvedType::Resolved(px) = resolved
+			&& px.is_finite()
+			&& !matches!(length, Length::Px(_))
+		{
+			let Some(compacted) =
+				self.transformer.compact(format_in!(in self.transformer.alloc(), "{}px", px).into_str())
+			else {
 				return;
 			};
+			if compacted.len() > self.transformer.compacted_len(length) {
+				return;
+			}
+			compacted
+		} else {
+			return;
+		};
 		if let Some(reduced) = self.transformer.parse::<Length>(replacement) {
 			self.transformer.replace(length, reduced);
 		}
@@ -154,23 +172,28 @@ mod tests {
 
 	#[test]
 	fn test_unitless_zero_resolves_to_number() {
-		// line-height is not safe to reduce to `0` as they're semantically different.
-		assert_no_transform!(CssMinifierFeature::ReduceLengths, CssAtomSet, StyleSheet, "body { line-height: 0px; }");
-		// tab-size is not safe to reduce to `0` as they're semantically different.
-		assert_no_transform!(CssMinifierFeature::ReduceLengths, CssAtomSet, StyleSheet, "body { tab-size: 0px; }");
-		// flex is not safe to reduce to `0` as it would be read as flex-grow or flex-shrink.
-		assert_no_transform!(
+		// line-height, tab-size and flex are not safe to reduce to `0` as they're semantically different.
+		assert_transform!(
 			CssMinifierFeature::ReduceLengths,
 			CssAtomSet,
 			StyleSheet,
-			"a { flex: 0px; } b { flex: 1 0px; } c { -webkit-flex: 0px; } d { -ms-flex: 1 0px; }"
+			"a { line-height: 0px; } b { tab-size: 0em; } c { flex: 2 0px; } d { font: 0px/0px serif; }",
+			"a { line-height: 0q; } b { tab-size: 0q; } c { flex: 2 0q; } d { font: 0/0q serif; }"
 		);
-		// font is not safe to reduce to `0` as it would change the line-height to a number.
+		// flex is safe to reduce to `0` when both numbers precede it.
+		assert_transform!(
+			CssMinifierFeature::ReduceLengths,
+			CssAtomSet,
+			StyleSheet,
+			"a { flex: 2 3 0px; }",
+			"a { flex: 2 3 0; }"
+		);
+		// Browsers which need the prefix do not support `q`.
 		assert_no_transform!(
 			CssMinifierFeature::ReduceLengths,
 			CssAtomSet,
 			StyleSheet,
-			"body { font: 12px/0px serif; }"
+			"a { -webkit-flex: 0px; -ms-flex: 1 0px; }"
 		);
 		// calc is not safe to reduce to `0` as it changes the return type
 		assert_no_transform!(

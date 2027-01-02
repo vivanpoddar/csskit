@@ -1,7 +1,7 @@
 use crate::{
 	AppliesTo, BoxPortion, BoxSide, CssAtomSet, CssMetadata, DeclarationKind, DeclarationMetadata, Inherits, Longhand,
-	NodeKinds, PropertyGroup, PropertyKind, Shorthand, SubstitutionKinds, Unresolved, unresolved::substitutions_in,
-	values,
+	NodeKinds, NoneOr, PropertyGroup, PropertyKind, Shorthand, SubstitutionKinds, UnitlessZeroResolves, Unresolved,
+	unresolved::substitutions_in, values,
 };
 use css_lexer::Kind;
 use css_parse::{
@@ -277,7 +277,15 @@ impl<'a> DeclarationValue<'a, CssMetadata> for StyleValue<'a> {
 				}
 			};
 		}
-		apply_properties!(property_metadata)
+		let mut meta = apply_properties!(property_metadata);
+		// A zero in `flex` is read as `flex-grow` or `flex-shrink`, until both are set.
+		if let Self::Flex(flex) = self
+			&& let NoneOr::Some(flex) = &flex.0
+			&& matches!(flex.flex_grow, Some((_, Some(_))))
+		{
+			meta.unitless_zero_resolves = UnitlessZeroResolves::Length;
+		}
+		meta
 	}
 	fn valid_declaration_name(p: &Parser<'a>, c: Cursor) -> bool {
 		let atom = p.to_atom::<CssAtomSet>(c);

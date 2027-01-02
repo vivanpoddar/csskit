@@ -1,5 +1,5 @@
 use crate::{
-	AttrFunction, CssMetadata, EnvFunction, FirstValidFunction, IdentFunction, IfFunction, MathFunction,
+	AttrFunction, CalcUnit, CssMetadata, EnvFunction, FirstValidFunction, IdentFunction, IfFunction, MathFunction,
 	RandomItemFunction, ReducedCalc, SubstitutionKinds, ToCalcLeaf, TreeCountingFunction, Unresolved, VarFunction,
 };
 use css_parse::{
@@ -211,10 +211,10 @@ impl<'a, T: ToCalcLeaf> NumericValue<'a, T> {
 	}
 }
 
-impl<T: PartialEq<f32>> PartialEq<f32> for NumericValue<'_, T> {
-	/// Only a literal is equal to a number, a function is not resolved.
+impl<T: ToCalcLeaf> PartialEq<f32> for NumericValue<'_, T> {
+	/// Compares the number this reduces to, so `calc(1 + 1)` is equal to `2.0`.
 	fn eq(&self, other: &f32) -> bool {
-		matches!(self, Self::Literal(literal) if literal == other)
+		self.reduce().and_then(|calc| calc.as_single()) == Some((CalcUnit::Number, f64::from(*other)))
 	}
 }
 
